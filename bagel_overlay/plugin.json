@@ -1,0 +1,21 @@
+{
+  "id": "bagel_overlay",
+  "name": "贝果宝箱雷达",
+  "summary": "依赖贝果插件的小地图定位，把 DUKE 站点的宝箱点位直接标在游戏小地图上。",
+  "version": "0.1.0",
+  "versionCode": 1,
+  "author": {
+    "name": "ShadowLemoon",
+    "url": "https://github.com/ShadowLemoon"
+  },
+  "homepage": "",
+  "risk": [
+    "network",
+    "filesystem"
+  ],
+  "compatibility": {
+    "minAppVersion": "0.0.0",
+    "minCoreApiVersion": 1,
+    "python": ">=3.11"
+  }
+}

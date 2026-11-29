@@ -1,0 +1,224 @@
+"""雷达定位线程：只读截图，定位玩家，不做任何输入。"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from threading import Event
+from typing import TYPE_CHECKING
+
+import numpy as np
+from PySide6.QtCore import QThread, Signal
+
+from one_dragon.utils import cv2_utils
+from one_dragon.utils.log_utils import log
+
+from .bigmap_registration import BigMapRegistrar, build_canvas_masks, is_big_map_open
+
+if TYPE_CHECKING:
+    from cv2.typing import MatLike
+    from PySide6.QtCore import QObject
+
+    from one_dragon.base.geometry.rectangle import Rect
+    from zzz_od.context.zzz_context import ZContext
+
+    from .bagel_api import BagelApi
+    from .bigmap_registration import BigMapPose
+
+TRACK_INTERVAL: float = 0.05
+"""采样周期（秒）：从上一帧开始截图算起，处理耗时会从等待里扣掉。"""
+
+MIN_WAIT: float = 0.005
+"""处理比采样周期还慢时也要留的最短间隙，让出 CPU。"""
+
+SEARCH_INTERVAL: float = 0.5
+"""丢失定位超过宽限后放慢采样，避免在非贝果场景白占 CPU。"""
+
+PAUSED_INTERVAL: float = 0.2
+"""游戏不在前台时的轮询间隔（秒）。"""
+
+IDLE_INTERVAL: float = 1.0
+"""游戏窗口不可用时的重试间隔（秒）。"""
+
+LOST_GRACE: float = 1.5
+"""丢失定位后多久才清掉雷达上的点位，避免偶发一帧没识别到就闪烁。"""
+
+BIG_MAP_RETRY_INTERVAL: float = 1.0
+"""大地图已打开但没配准上时的重试间隔（秒）：整体搜索要约半秒，不能每帧都做。"""
+
+
+@dataclass(frozen=True)
+class RadarFrame:
+    """一次成功的定位结果。"""
+
+    map_id: str
+    """命中的贝果地图标识。"""
+
+    position: tuple[float, float]
+    """玩家的贝果画布全局坐标。"""
+
+    timestamp: float = field(default_factory=time.monotonic, compare=False)
+    """截图时刻（``time.monotonic`` 秒），足迹判定按它算前后时间窗口。"""
+
+
+def _crop_minimap(screenshot: MatLike, rect: Rect) -> MatLike | None:
+    """裁出三通道小地图，与贝果定位用同一套裁剪。"""
+    crop = cv2_utils.crop_image_only(screenshot, rect)
+    if crop is None or crop.size == 0:
+        return None
+    if crop.ndim == 2:
+        crop = np.stack([crop] * 3, axis=-1)
+    return crop
+
+
+class RadarTrackThread(QThread):
+    """游戏在前台时持续定位，把结果交给浮层窗口；调用 ``stop`` 后退出。
+
+    平时定位小地图；局内大地图打开时，改为把大地图配准到贝果画布。
+    """
+
+    frame_ready = Signal(object)
+    """小地图定位结果：``RadarFrame``；丢失定位超过宽限时为 None。"""
+
+    big_map_ready = Signal(object)
+    """大地图配准结果：``BigMapPose``；大地图关闭或没配准上时为 None。"""
+
+    big_map_open_changed = Signal(bool)
+    """大地图是否盖住了小地图，只在变化时发出；不管有没有配准上都算打开。游戏失去前台时算已关闭。"""
+
+    status_changed = Signal(str)
+    """当前状态文案，只在变化时发出。"""
+
+    def __init__(
+        self, ctx: ZContext, api: BagelApi, big_map_enabled: bool, parent: QObject | None = None,
+    ) -> None:
+        """
+        Args:
+            ctx: 运行上下文。
+            api: 贝果定位能力。
+            big_map_enabled: 是否在局内大地图上标注。
+            parent: Qt 父对象。
+        """
+        super().__init__(parent)
+        self.ctx: ZContext = ctx
+        self._api: BagelApi = api
+        self._stop: Event = Event()
+        self._status: str = ''
+        self._big_map_enabled: bool = big_map_enabled
+        self._big_map_open: bool = False
+
+    def stop(self) -> None:
+        """请求停止；当前这一帧处理完就退出。"""
+        self._stop.set()
+
+    def set_big_map_enabled(self, enabled: bool) -> None:
+        """开关大地图标注，下一帧生效。"""
+        self._big_map_enabled = enabled
+
+    def run(self) -> None:
+        """线程入口：异常只记日志并把状态交给界面。"""
+        try:
+            self._track()
+        except Exception:
+            log.error('贝果宝箱雷达定位线程异常退出', exc_info=True)
+            self._set_status('定位线程异常退出，详见日志')
+
+    def _set_status(self, text: str) -> None:
+        """状态变化才通知界面。"""
+        if text != self._status:
+            self._status = text
+            self.status_changed.emit(text)
+
+    def _set_big_map_open(self, is_open: bool) -> None:
+        """大地图开关状态变化才通知界面。"""
+        if is_open != self._big_map_open:
+            self._big_map_open = is_open
+            self.big_map_open_changed.emit(is_open)
+
+    def _track(self) -> None:
+        """循环：游戏在前台时截图，大地图打开就配准大地图，否则定位小地图。"""
+        area = self.ctx.screen_loader.get_area(*self._api.minimap_area)
+        if area is None:
+            self._set_status('缺少贝果的小地图区域定义，请确认贝果插件已启用')
+            return
+        rect = area.pc_rect
+
+        map_locators = self._api.load_map_locators()
+        locator = self._api.multi_map_locator(map_locators)
+        registrar = BigMapRegistrar(build_canvas_masks(
+            (item.map_id, item.image_path, item.origin) for item in map_locators
+        ))
+        last_hit: float | None = None
+        lost_reported = True
+        big_map_pose: BigMapPose | None = None
+        next_due = time.monotonic()
+        self._set_status('等待进入贝果地图')
+
+        while not self._stop.is_set():
+            started = time.monotonic()
+            interval = IDLE_INTERVAL
+            controller = self.ctx.controller
+            if controller is None or not controller.is_game_window_ready:
+                self._set_big_map_open(False)
+                self._set_status('等待游戏窗口')
+            elif not controller.game_win.is_win_active:
+                # 游戏不在前台时看不到大地图，这段时间照常计入「多久没定位」
+                self._set_big_map_open(False)
+                self._set_status('游戏不在前台，已暂停')
+                interval = PAUSED_INTERVAL
+            else:
+                interval = TRACK_INTERVAL
+                screenshot = self._grab_screenshot(controller)
+                if screenshot is not None and self._big_map_enabled and is_big_map_open(screenshot):
+                    self._set_big_map_open(True)
+                    # 大地图盖住了小地图，不等宽限就清掉小地图上的点位；放在配准前，免得整体搜索期间还留着
+                    last_hit = None
+                    if not lost_reported:
+                        lost_reported = True
+                        self.frame_ready.emit(None)
+                    new_pose = registrar.register(screenshot, big_map_pose)
+                    if new_pose is not None or big_map_pose is not None:
+                        self.big_map_ready.emit(new_pose)
+                    big_map_pose = new_pose
+                    if new_pose is None:
+                        interval = BIG_MAP_RETRY_INTERVAL
+                        self._set_status('大地图上没认出地图，等待重试')
+                    else:
+                        self._set_status(f'已标注大地图：{new_pose.map_id}')
+                else:
+                    self._set_big_map_open(False)
+                    if big_map_pose is not None:
+                        big_map_pose = None
+                        self.big_map_ready.emit(None)
+                    crop = _crop_minimap(screenshot, rect) if screenshot is not None else None
+                    result = locator.locate(crop) if crop is not None else None
+                    if result is not None:
+                        hit, _score, center = result
+                        last_hit = started
+                        lost_reported = False
+                        self._set_status(f'已定位：{hit.map_id}')
+                        self.frame_ready.emit(
+                            RadarFrame(
+                                hit.map_id, (float(center[0]), float(center[1])), started,
+                            )
+                        )
+                    elif last_hit is None or started - last_hit > LOST_GRACE:
+                        # 宽限内偶发丢帧要尽快重新锁定；丢久了才放慢，免得在非贝果场景白占 CPU
+                        interval = SEARCH_INTERVAL
+                        if not lost_reported:
+                            lost_reported = True
+                            self.frame_ready.emit(None)
+                            self._set_status('等待进入贝果地图')
+            # 按固定节拍排下一次：系统定时器粒度约 15ms，等待会被取整，逐次扣除处理耗时仍会偏慢，
+            # 所以以上一次的计划时刻为基准累加，取整误差会在下一次被抵消；落后了就不补发
+            now = time.monotonic()
+            next_due = max(next_due + interval, now)
+            self._stop.wait(max(MIN_WAIT, next_due - now))
+
+    @staticmethod
+    def _grab_screenshot(controller) -> MatLike | None:
+        """截一帧；游戏窗口在两次检查之间关闭时返回 None。"""
+        try:
+            return controller.get_screenshot()
+        except RuntimeError:
+            return None
