@@ -8,7 +8,7 @@
     "name": "ShadowLemoon",
     "url": "https://github.com/ShadowLemoon"
   },
-  "homepage": "",
+  "homepage": "https://github.com/ShadowLemoon/bagel-overlay",
   "risk": [
     "network",
     "filesystem"
