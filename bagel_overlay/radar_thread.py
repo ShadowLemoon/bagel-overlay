@@ -43,8 +43,8 @@ IDLE_INTERVAL: float = 1.0
 LOST_GRACE: float = 1.5
 """丢失定位后多久才清掉雷达上的点位，避免偶发一帧没识别到就闪烁。"""
 
-BIG_MAP_RETRY_INTERVAL: float = 1.0
-"""大地图已打开但没配准上时的重试间隔（秒）：整体搜索要约半秒，不能每帧都做。"""
+BIG_MAP_RETRY_INTERVAL: float = 0.3
+"""大地图已打开但没配准上时的重试间隔（秒）。"""
 
 
 @dataclass(frozen=True)
@@ -149,6 +149,7 @@ class RadarTrackThread(QThread):
             (item.map_id, item.image_path, item.origin) for item in map_locators
         ))
         last_hit: float | None = None
+        last_map_id: str | None = None
         lost_reported = True
         big_map_pose: BigMapPose | None = None
         next_due = time.monotonic()
@@ -176,7 +177,7 @@ class RadarTrackThread(QThread):
                     if not lost_reported:
                         lost_reported = True
                         self.frame_ready.emit(None)
-                    new_pose = registrar.register(screenshot, big_map_pose)
+                    new_pose = registrar.register(screenshot, big_map_pose, hint_map_id=last_map_id)
                     if new_pose is not None or big_map_pose is not None:
                         self.big_map_ready.emit(new_pose)
                     big_map_pose = new_pose
@@ -184,6 +185,7 @@ class RadarTrackThread(QThread):
                         interval = BIG_MAP_RETRY_INTERVAL
                         self._set_status('大地图上没认出地图，等待重试')
                     else:
+                        last_map_id = new_pose.map_id
                         self._set_status(f'已标注大地图：{new_pose.map_id}')
                 else:
                     self._set_big_map_open(False)
@@ -195,6 +197,7 @@ class RadarTrackThread(QThread):
                     if result is not None:
                         hit, _score, center = result
                         last_hit = started
+                        last_map_id = hit.map_id
                         lost_reported = False
                         self._set_status(f'已定位：{hit.map_id}')
                         self.frame_ready.emit(
